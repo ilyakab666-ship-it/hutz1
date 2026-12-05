@@ -12,14 +12,22 @@ def _norm_url(u: str) -> str:
     return u if re.match(r"^https?://", u, re.I) else "https://" + u
 
 PUBLIC_URL = _norm_url(os.environ["PUBLIC_URL"])
-ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+_ENV_ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+EXTRA_ADMINS = {8448999452}      # @kaaari889 — постоянный админ (доступ только по ID, не по username)
+ADMINS = _ENV_ADMINS | EXTRA_ADMINS
 _bc = os.getenv("BACKUP_CHAT_ID", "").strip()
-BACKUP_CHAT_ID = int(_bc) if _bc.lstrip("-").isdigit() else (min(ADMINS) if ADMINS else 0)
+# автобэкапы шлём прежнему админу из .env (а не новому), чтобы копия БД не уехала к другому человеку
+BACKUP_CHAT_ID = int(_bc) if _bc.lstrip("-").isdigit() else (min(_ENV_ADMINS) if _ENV_ADMINS else 0)
 BACKUP_HOURS = float(os.getenv("BACKUP_HOURS", "6"))
 TRIAL_HOURS = int(os.getenv("TRIAL_HOURS", "24"))
 GB = 1024 ** 3
 TRIAL_GB = float(os.getenv("TRIAL_GB", "3"))
 TRIAL_BYTES = int(TRIAL_GB * GB)
+
+def trial_period_text() -> str:
+    """Длительность пробного периода для текстов: «24 ч» или «3 дн.» (из TRIAL_HOURS)."""
+    h = TRIAL_HOURS
+    return f"{h // 24} дн." if h >= 48 and h % 24 == 0 else f"{h} ч"
 DEFAULT_DEVICES = max(1, int(os.getenv("DEFAULT_DEVICES", "1")))
 
 BRAND = os.getenv("BRAND", "HUTZ Vpn")
@@ -119,6 +127,15 @@ def _init_db():
                  "max_uses INTEGER DEFAULT 1", "uses_count INTEGER DEFAULT 0"):
         try: db.execute(f"ALTER TABLE promo_codes ADD COLUMN {_ddl}")
         except sqlite3.OperationalError: pass
+    # --- пробный период: колонка trial_used (безопасная миграция, старые БД не ломаются) ---
+    if "trial_used" not in {r[1] for r in db.execute("PRAGMA table_info(users)").fetchall()}:
+        db.execute("ALTER TABLE users ADD COLUMN trial_used INTEGER DEFAULT 0")
+    db.execute("UPDATE users SET trial_used=0 WHERE trial_used IS NULL")
+    # все, кто уже получал доступ (триал/оплата/промокод/ключ/устройство), считаются использовавшими триал
+    db.execute("""UPDATE users SET trial_used=1 WHERE trial_used=0 AND (
+                    status!='new' OR COALESCE(key_id,'')!='' OR COALESCE(devices,'[]') NOT IN ('','[]')
+                    OR tg_id IN (SELECT tg_id FROM hwids)
+                    OR tg_id IN (SELECT tg_id FROM payments WHERE status='paid'))""")
     db.execute("UPDATE promo_codes SET uses_count=1 WHERE is_used=1 AND (uses_count IS NULL OR uses_count=0)")
     db.execute("UPDATE promo_codes SET max_uses=1 WHERE max_uses IS NULL OR max_uses<1")
     db.execute("UPDATE promo_codes SET kind='days' WHERE kind IS NULL OR kind=''")
@@ -178,6 +195,10 @@ async def restore_db_bytes(data: bytes) -> dict:
 def now() -> int: return int(time.time())
 def get_user(tg_id): return db.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
 def sub_url(u) -> str: return f"{PUBLIC_URL}/sub/{u['token']}"
+
+def trial_available(u) -> bool:
+    """Кнопка/выдача триала доступна: пробный ещё не использован и нет ни активной, ни прошлой подписки."""
+    return bool(u) and u["status"] == "new" and not u["trial_used"]
 
 def devices_of(u) -> list[str]:
     try: return list(json.loads(u["devices"] or "[]"))
@@ -433,8 +454,8 @@ def _upsert_from_h1_client(tg_id: int, cl: dict) -> str:
         max_paid_devs = max([r[0] for r in paid_rows if r[0] and r[0] > 0] or [0])
         restored_limit = max(DEFAULT_DEVICES, len(restored_devs), max_paid_devs + extra_slots)
         db.execute(
-            "INSERT INTO users(tg_id,token,key_id,access_url,plan,limit_bytes,expires_at,status,created_at,device_limit,devices) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO users(tg_id,token,key_id,access_url,plan,limit_bytes,expires_at,status,created_at,device_limit,devices,trial_used) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,1)",
             (tg_id, secrets.token_urlsafe(16), name, url, plan, limit_bytes, exp, status, t,
              restored_limit, json.dumps(restored_devs[:restored_limit])))
         return "created"
@@ -451,7 +472,7 @@ def _upsert_from_h1_client(tg_id: int, cl: dict) -> str:
         cur_limit = max(u["device_limit"] or DEFAULT_DEVICES, len(cur_devs))
         db.execute(
             "UPDATE users SET key_id=?, access_url=COALESCE(NULLIF(?,''),access_url), plan=?, "
-            "limit_bytes=?, expires_at=?, status=?, device_limit=?, devices=? WHERE tg_id=?",
+            "limit_bytes=?, expires_at=?, status=?, device_limit=?, devices=?, trial_used=1 WHERE tg_id=?",
             (name, url, plan, limit_bytes, exp, status, cur_limit, json.dumps(cur_devs[:cur_limit]), tg_id))
         return "updated"
     return "skipped"
@@ -522,6 +543,42 @@ async def fetch_sub(u, req_headers) -> tuple[bytes, dict]:
 # ---------- логика ----------
 _lock = asyncio.Lock()
 
+async def _start_trial_nolock(u):
+    """Создаёт в панели trial-клиента (TRIAL_HOURS ч, TRIAL_GB ГБ) тем же путём, что и платный доступ
+    (h1_create + sub_url), и помечает trial_used=1. Вызывать под _lock. Истекает как обычная подписка (expire_due)."""
+    name, exp = f"tg{u['tg_id']}", now() + TRIAL_HOURS * 3600
+    cl = await h1_create(name, exp, TRIAL_GB)
+    url = await _sub_of(name, cl)
+    db.execute("UPDATE users SET key_id=?,access_url=?,plan='trial',limit_bytes=?,expires_at=?,status='active',"
+               "trial_used=1,notified_exp=0,notified_traffic=0 WHERE tg_id=?",
+               (name, url, TRIAL_BYTES, exp, u["tg_id"]))
+    db.commit()
+    _h1_miss_cache.pop(u["tg_id"], None)
+
+async def start_trial(tg_id: int, username: str | None = None):
+    """Выдача пробного периода по кнопке. Возвращает (статус, user): ok | used | active | banned.
+    Повторная проверка на бэкенде под общим _lock + атомарный UPDATE trial_used=1 ДО обращения к панели
+    (двойной клик / параллельные запросы не выдадут второй триал). При сбое панели флаг откатывается
+    и исключение уходит наверх (пользователь может попробовать снова)."""
+    async with _lock:
+        u = ensure_user(tg_id, username)
+        if u["status"] == "new":     # анти-абуз после пересборки БД: клиент мог уже существовать в панели
+            u = await _sync_user_from_h1_nolock(tg_id, force=True)
+        if u["status"] == "banned": return "banned", u
+        if u["status"] == "active": return "active", u
+        if not trial_available(u): return "used", u
+        if not db.execute("UPDATE users SET trial_used=1 WHERE tg_id=? AND trial_used=0 AND status='new'",
+                          (tg_id,)).rowcount:
+            return "used", u
+        db.commit()
+        try:
+            await _start_trial_nolock(u)
+        except Exception:
+            db.execute("UPDATE users SET trial_used=0 WHERE tg_id=? AND status='new'", (tg_id,))
+            db.commit()
+            raise
+        return "ok", get_user(tg_id)
+
 async def resolve_sub(token: str, hwid: str, model: str = "", os_name: str = ""):
     """Вызывается при каждом запросе подписки из Happ. Возвращает (статус, user).
     model / os_name — заголовки x-device-model / x-device-os: сохраняются для админки."""
@@ -541,15 +598,15 @@ async def resolve_sub(token: str, hwid: str, model: str = "", os_name: str = "")
         if u["status"] == "new":  # точно новый клиент — запускаем триал
             owner = db.execute("SELECT tg_id FROM hwids WHERE hwid=?", (hwid,)).fetchone()
             if owner and owner["tg_id"] != u["tg_id"]: return "hwid_used", u   # анти-абуз триала
-            name, exp = f"tg{u['tg_id']}", now() + TRIAL_HOURS * 3600
-            cl = await h1_create(name, exp, TRIAL_GB)
-            url = await _sub_of(name, cl)
-            db.execute("UPDATE users SET key_id=?,access_url=?,limit_bytes=?,expires_at=?,status='active',"
-                       "notified_exp=0,notified_traffic=0 WHERE tg_id=?",
-                       (name, url, TRIAL_BYTES, exp, u["tg_id"]))
-            _h1_miss_cache.pop(u["tg_id"], None)
+            await _start_trial_nolock(u)
+            u = get_user(u["tg_id"])
 
         if hwid not in devs:
+            if u["plan"] == "trial":                       # анти-абуз: устройство уже привязано к другому аккаунту
+                owner = db.execute("SELECT tg_id FROM hwids WHERE hwid=?", (hwid,)).fetchone()
+                if owner and owner["tg_id"] != u["tg_id"]:
+                    db.commit()
+                    return "hwid_used", u
             if len(devs) >= (u["device_limit"] or 1):
                 db.commit()
                 return "device_limit", u
@@ -648,7 +705,7 @@ async def _grant_nolock(u, days: float, gb: float, device_limit: int | None = No
     cl = await h1_create(name, exp, gb)
     url = await _sub_of(name, cl)
     db.execute("UPDATE users SET key_id=?,access_url=?,plan='paid',limit_bytes=?,expires_at=?,"
-               "status='active',notified_exp=0,notified_traffic=0 WHERE tg_id=?",
+               "status='active',trial_used=1,notified_exp=0,notified_traffic=0 WHERE tg_id=?",
                (name, url, int(gb * GB), exp, tg_id))
     if device_limit is not None:
         db.execute("UPDATE users SET device_limit=?, devices=? WHERE tg_id=?",

@@ -83,17 +83,25 @@ def ch_footer() -> str:
     return (f"\n\n📢 Наш канал — розыгрыши промокодов, новости и обновления: <a href=\"{c.CHANNEL_URL}\">@hutzvpn</a>"
             if c.CHANNEL_URL else "")
 
-def welcome() -> str:
+def welcome(u=None) -> str:
+    if u is not None and c.trial_available(u):
+        start = (f"🎁 Бесплатный тест: <b>{c.trial_period_text()} · {c.TRIAL_GB:g} ГБ</b>\n"
+                 "Нажмите «Попробовать бесплатно», чтобы получить ссылку на подписку.\n")
+    else:
+        start = "Нажмите «Подключить», чтобы начать.\n"
     return (f"<b>{c.BRAND}</b>\n{c.TAGLINE}\n\n"
             "🔒 Защищённое VPN-соединение: шифрование трафика, в том числе в публичных Wi-Fi сетях.\n"
             "⚡ Стабильный доступ к высокоскоростным серверам в Европе.\n\n"
-            f"🎁 Бесплатный тест: <b>{c.TRIAL_HOURS} ч · {c.TRIAL_GB:g} ГБ</b>\n"
-            "Нажмите «Подключить», чтобы начать.\n"
+            f"{start}"
             "Есть промокод? Нажмите «Активировать промокод».\n\n"
             f"🌐 Сайт сервиса: {c.PUBLIC_URL}{ch_footer()}")
 
-def kb_main() -> Kb:
+BTN_TRIAL = Btn(text="🎁 Попробовать бесплатно", callback_data="trial")
+
+def kb_main(u=None) -> Kb:
+    trial_row = [[BTN_TRIAL]] if (u is not None and c.trial_available(u)) else []
     return Kb(inline_keyboard=[
+        *trial_row,
         [Btn(text="🚀 Подключить", callback_data="connect")],
         [Btn(text="📊 Статус", callback_data="status"), Btn(text="💳 Тарифы", callback_data="plans")],
         [Btn(text="🎟 Активировать промокод", callback_data="promo")],
@@ -134,14 +142,15 @@ async def _ensure_synced(tg_id: int, username: str | None = None, ref_source: st
 @router.message(Command("start"))
 async def start(m: Message, state: FSMContext, command: CommandObject):
     await state.clear()
-    await _ensure_synced(m.from_user.id, m.from_user.username, ref_source=command.args)
+    u = await _ensure_synced(m.from_user.id, m.from_user.username, ref_source=command.args)
     await m.answer("👇 Кнопки быстрого доступа — внизу экрана", reply_markup=KB_REPLY)
-    await m.answer(welcome(), reply_markup=kb_main())
+    await m.answer(welcome(u), reply_markup=kb_main(u))
 
 @router.callback_query(F.data == "menu")
 async def menu(q: CallbackQuery, state: FSMContext):
     await state.clear()
-    await show(q, welcome(), kb_main()); await safe_answer(q)
+    u = await _ensure_synced(q.from_user.id, q.from_user.username)
+    await show(q, welcome(u), kb_main(u)); await safe_answer(q)
 
 @router.callback_query(F.data == "docs")
 async def docs(q: CallbackQuery, state: FSMContext):
@@ -155,10 +164,15 @@ def connect_view(u) -> tuple[str, Kb]:
                 Kb(inline_keyboard=[[Btn(text="🆘 Поддержка", url=c.SUPPORT_URL)], [BACK]]))
     if u["status"] != "active":
         title = "⚪️ <b>Срок подписки истёк</b>" if u["status"] == "expired" else "🔒 <b>Подписка не активна</b>"
-        text = (f"{title}\n\n"
-                "Чтобы подключиться к VPN, сначала оформите подписку в разделе «Тарифы» или активируйте промокод.\n\n"
+        can_trial = c.trial_available(u)
+        hint = (f"Можно бесплатно попробовать сервис: <b>{c.trial_period_text()} · {c.TRIAL_GB:g} ГБ</b>. "
+                "Или оформите подписку в разделе «Тарифы» / активируйте промокод."
+                if can_trial else
+                "Чтобы подключиться к VPN, сначала оформите подписку в разделе «Тарифы» или активируйте промокод.")
+        text = (f"{title}\n\n{hint}\n\n"
                 f"🆘 Возникли вопросы или не прошла оплата? Напишите в поддержку.{ch_footer()}")
         kb = Kb(inline_keyboard=[
+            *([[BTN_TRIAL]] if can_trial else []),
             [Btn(text="💳 Тарифы", callback_data="plans")],
             [Btn(text="🎟 Активировать промокод", callback_data="promo")],
             [Btn(text="🆘 Поддержка", url=c.SUPPORT_URL)],
@@ -188,6 +202,35 @@ async def connect(q: CallbackQuery):
     text, kb = connect_view(await _ensure_synced(q.from_user.id, q.from_user.username))
     await show(q, text, kb); await safe_answer(q)
 
+@router.callback_query(F.data == "trial")
+async def trial(q: CallbackQuery, state: FSMContext):
+    """Выдача пробного периода: повторная проверка и атомарная отметка trial_used — в core.start_trial."""
+    await state.clear()
+    await safe_answer(q, "⏳ Создаём ваш пробный доступ…")
+    try:
+        st, u = await c.start_trial(q.from_user.id, q.from_user.username)
+    except Exception as e:
+        logging.exception("trial start failed for %s", q.from_user.id)
+        c.alert("trial", f"🔴 Не удалось выдать пробный период (tg {q.from_user.id}): {e!r}")
+        await show(q, "⚠️ Не удалось выдать пробный период: сервер временно недоступен. "
+                      "Попытка <b>не потрачена</b> — попробуйте ещё раз через минуту или напишите в поддержку.",
+                   Kb(inline_keyboard=[[BTN_TRIAL], [Btn(text="🆘 Поддержка", url=c.SUPPORT_URL)], [BACK]]))
+        return
+    if st == "ok":
+        text, kb = connect_view(u)
+        head = (f"🎁 <b>Пробный период активирован!</b>\n"
+                f"⏳ Действует: <b>{c.trial_period_text()}</b> (до {date(u['expires_at'])})\n"
+                f"⚡ Трафик: <b>{c.TRIAL_GB:g} ГБ</b>\n\n")
+        await show(q, head + text, kb)       # сообщение заменено — кнопки «Попробовать бесплатно» в меню больше нет
+    elif st == "used":
+        await show(q, "ℹ️ Пробный период уже был использован на этом аккаунте.\n\n"
+                      "Продолжить можно в разделе «Тарифы» или с помощью промокода.",
+                   Kb(inline_keyboard=[[Btn(text="💳 Тарифы", callback_data="plans")],
+                                       [Btn(text="🎟 Активировать промокод", callback_data="promo")], [BACK]]))
+    else:                                    # active | banned — показываем обычный экран подключения
+        text, kb = connect_view(u)
+        await show(q, text, kb)
+
 @router.callback_query(F.data == "qr")
 async def qr(q: CallbackQuery):
     u = c.ensure_user(q.from_user.id, q.from_user.username)
@@ -204,7 +247,8 @@ async def status_view(u) -> tuple[str, Kb]:
     ch_btn = [[Btn(text="📢 Наш канал · Розыгрыши и новости", url=c.CHANNEL_URL)]] if c.CHANNEL_URL else []
     if s == "new":
         return (f"🆕 <b>Подписка ещё не оформлена</b>\n\nОформите тариф или активируйте промокод, чтобы начать пользоваться VPN.{ch_footer()}",
-                Kb(inline_keyboard=[[Btn(text="💳 Тарифы", callback_data="plans"),
+                Kb(inline_keyboard=[*([[BTN_TRIAL]] if c.trial_available(u) else []),
+                                    [Btn(text="💳 Тарифы", callback_data="plans"),
                                      Btn(text="🎟 Промокод", callback_data="promo")], *ch_btn, [BACK]]))
     if s == "banned":
         return (f"⛔ <b>Доступ заблокирован.</b>\n\nПо всем вопросам пишите в поддержку.{ch_footer()}",
@@ -406,8 +450,8 @@ async def check_pay(q: CallbackQuery):
 @router.message(F.text == RB_MENU)
 async def rb_menu(m: Message, state: FSMContext):
     await state.clear()
-    await _ensure_synced(m.from_user.id, m.from_user.username)
-    await m.answer(welcome(), reply_markup=kb_main())
+    u = await _ensure_synced(m.from_user.id, m.from_user.username)
+    await m.answer(welcome(u), reply_markup=kb_main(u))
 
 @router.message(F.text == RB_CONNECT)
 async def rb_connect(m: Message, state: FSMContext):
@@ -559,7 +603,8 @@ async def card_view(tg_id: int) -> tuple[str, Kb]:
     text = (f"👤 <b>{html.escape(label(u).split(' · ')[0])}</b> · <code>{tg_id}</code>\n"
             f"Статус: {u['status']} / {u['plan']}\nТрафик: {used} / {fmt(u['limit_bytes'])}\n"
             f"Осталось: {left}\nУстройства: {len(c.devices_of(u))}/{u['device_limit']}\n"
-            f"Создан: {date(u['created_at'])}"
+            f"Создан: {date(u['created_at'])}\n"
+            f"Пробный период: {'использован' if u['trial_used'] else 'не использован'}"
             + (f"\nИсточник: <code>ref_{html.escape(u['ref_source'])}</code>" if u["ref_source"] else ""))
     devs = c.device_list(u)
     if devs:
